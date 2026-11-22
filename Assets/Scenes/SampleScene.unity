@@ -395,6 +395,12 @@ MonoBehaviour:
   m_EditorClassIdentifier: Assembly-CSharp::QiParticleRenderer
   _particlePrefab: {fileID: 8106821259280175001, guid: 5108c9dd84c656d42b80796019b38732, type: 3}
   _particleSize: 0.15
+  _elementColors:
+  - {r: 0.25, g: 0.85, b: 0.35, a: 1}
+  - {r: 1, g: 0.35, b: 0.12, a: 1}
+  - {r: 0.85, g: 0.62, b: 0.22, a: 1}
+  - {r: 0.9, g: 0.92, b: 0.98, a: 1}
+  - {r: 0.15, g: 0.5, b: 1, a: 1}
 --- !u!4 &995855383
 Transform:
   m_ObjectHideFlags: 0
@@ -551,10 +557,13 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d2c692c9728dee24ab5c083a7cc394f8, type: 3}
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::QiParticleManager
-  _speedLimit: 2
+  _speedLimit: 5
   _accelerationScale: 1
   _densityReference: 1
   _blurSigmaCells: 2
+  _pressureStrength: 1
+  _pressureSigmaCells: 0.75
+  _pressureReferenceDensity: 10
   _interaction:
   - 0
   - 0
