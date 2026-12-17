@@ -1,110 +1,192 @@
 ﻿using Unity.Mathematics;
-using UnityEngine;
 
 /// <summary>
-/// Defines a straight stream channel. Particles inside the corridor are carried along it.
+/// Polyline stream channel. Built from world-space points.
 /// </summary>
-public sealed class StreamChannel : MonoBehaviour
+public sealed class StreamChannel
 {
-    [Tooltip("World-space start point of the channel axis.")]
-    [SerializeField] Vector2 _start = new Vector2(-4f, 0f);
-    [Tooltip("World-space end point of the channel axis.")]
-    [SerializeField] Vector2 _end = new Vector2(4f, 0f);
-    [Tooltip("Capture distance from the axis, in world units.")]
-    [SerializeField] float _radius = 0.6f;
-    [Tooltip("Release distance multiplier. Values above 1 add hysteresis.")]
-    [SerializeField] float _releaseRadiusMultiplier = 1.3f;
-    [Tooltip("Target flow speed along the channel, in world units per second.")]
-    [SerializeField] float _flowSpeed = 1.5f;
-    [Tooltip("How strongly the flow pulls particle speed toward the target flow speed, 1/s.")]
-    [SerializeField] float _flowInfluence = 2f;
-    [Tooltip("How strongly a captured particle is pushed back toward the corridor when near edges.")]
-    [SerializeField] float _pullStrength = 6f;
-    [Tooltip("Damping applied to lateral velocity while captured, 1/s.")]
-    [SerializeField] float _lateralDamping = 0.5f;
-    [Tooltip("Wrap particles to the start when they pass the end.")]
-    [SerializeField] bool _loop = false;
+    public float Radius;
+    public float ReleaseRadiusMultiplier = 1.3f;
+    public float FlowSpeed = 2f;
+    public float FlowInfluence = 2f;
+    public float PullStrength = 6f;
+    public float LateralDamping = 0.5f;
 
-    public float Radius => _radius;
-    public float ReleaseRadius => _radius * _releaseRadiusMultiplier;
-    public float FlowSpeed => _flowSpeed;
-    public float FlowInfluence => _flowInfluence;
-    public float PullStrength => _pullStrength;
-    public float LateralDamping => _lateralDamping;
-    public bool Loop => _loop;
+    readonly float2[] _points;
+    readonly float2[] _directions;
+    readonly float2[] _normals;
+    readonly float[] _lengths;
+    readonly float[] _cumulativeLengths;
+    readonly float _totalLength;
+    readonly float2 _boundsMin;
+    readonly float2 _boundsMax;
 
-    public float2 StartPoint => new float2(_start.x, _start.y);
-    public float2 EndPoint => new float2(_end.x, _end.y);
+    public float ReleaseRadius => Radius * ReleaseRadiusMultiplier;
+    public int SegmentCount => _points.Length - 1;
+    public bool IsValid => _points != null && _points.Length >= 2;
+    public float2 BoundsMin => _boundsMin;
+    public float2 BoundsMax => _boundsMax;
+    public float TotalLength => _totalLength;
 
-    public float Length
+    public StreamChannel(float2[] points, float radius, float flowSpeed, float flowInfluence, float pullStrength, float lateralDamping, float releaseRadiusMultiplier)
     {
-        get
+        _points = points;
+        Radius = radius;
+        FlowSpeed = flowSpeed;
+        FlowInfluence = flowInfluence;
+        PullStrength = pullStrength;
+        LateralDamping = lateralDamping;
+        ReleaseRadiusMultiplier = releaseRadiusMultiplier;
+
+        _directions = new float2[SegmentCount];
+        _normals = new float2[SegmentCount];
+        _lengths = new float[SegmentCount];
+        _cumulativeLengths = new float[SegmentCount];
+
+        float2 min = new float2(float.MaxValue, float.MaxValue);
+        float2 max = new float2(float.MinValue, float.MinValue);
+
+        for (int i = 0; i < _points.Length; i++)
         {
-            float2 axis = EndPoint - StartPoint;
-            return math.length(axis);
+            float2 point = _points[i];
+            min = math.min(min, point);
+            max = math.max(max, point);
         }
-    }
 
-    public float2 Direction
-    {
-        get
+        _boundsMin = min - new float2(radius, radius);
+        _boundsMax = max + new float2(radius, radius);
+
+        float cumulative = 0f;
+        for (int i = 0; i < SegmentCount; i++)
         {
-            float2 axis = EndPoint - StartPoint;
+            float2 axis = _points[i + 1] - _points[i];
             float length = math.length(axis);
-            if (length <= 1e-5f)
+            _lengths[i] = length;
+            _cumulativeLengths[i] = cumulative;
+            cumulative += length;
+
+            if (length > 1e-5f)
             {
-                return new float2(1f, 0f);
+                float2 direction = axis / length;
+                _directions[i] = direction;
+                _normals[i] = new float2(-direction.y, direction.x);
             }
-
-            return axis / length;
+            else
+            {
+                _directions[i] = new float2(1f, 0f);
+                _normals[i] = new float2(0f, 1f);
+            }
         }
+
+        _totalLength = cumulative;
     }
 
-    public float2 Normal
+    public bool ContainsInBounds(float2 position)
     {
-        get
+        return position.x >= _boundsMin.x && position.x <= _boundsMax.x
+            && position.y >= _boundsMin.y && position.y <= _boundsMax.y;
+    }
+
+    public bool Project(float2 position, out int bestSegmentIndex, out float bestSegmentT, out float bestOffset, out float bestDistance)
+    {
+        bestSegmentIndex = -1;
+        bestSegmentT = 0f;
+        bestOffset = 0f;
+        bestDistance = float.MaxValue;
+
+        if (!IsValid)
         {
-            float2 direction = Direction;
-            return new float2(-direction.y, direction.x);
+            return false;
         }
+
+        for (int i = 0; i < SegmentCount; i++)
+        {
+            ProjectSegment(position, i, out float t, out float offset, out float distance);
+            if (distance < bestDistance)
+            {
+                bestDistance = distance;
+                bestSegmentIndex = i;
+                bestSegmentT = t;
+                bestOffset = offset;
+            }
+        }
+
+        return bestSegmentIndex >= 0;
     }
 
-    /// <summary>
-    /// Projects a world position onto the channel axis.
-    /// Returns unclamped t in axis-length units and signed lateral offset.
-    /// </summary>
-    public void Project(float2 position, out float t, out float offset)
+    public void ProjectSegment(float2 position, int segmentIndex, out float segmentT, out float signedOffset, out float distance)
     {
-        float2 start = StartPoint;
-        float2 axis = EndPoint - start;
-        float length = math.length(axis);
+        float2 a = _points[segmentIndex];
+        float length = _lengths[segmentIndex];
         if (length <= 1e-5f)
         {
-            t = 0f;
-            offset = 0f;
+            segmentT = 0f;
+            float2 diff = position - a;
+            signedOffset = diff.y;
+            distance = math.length(diff);
             return;
         }
 
-        float2 direction = axis / length;
-        float2 normal = new float2(-direction.y, direction.x);
-        float2 delta = position - start;
-        t = math.dot(delta, direction) / length;
-        offset = math.dot(delta, normal);
+        float2 direction = _directions[segmentIndex];
+        float2 normal = _normals[segmentIndex];
+        float2 delta = position - a;
+        segmentT = math.clamp(math.dot(delta, direction) / length, 0f, 1f);
+        float2 closest = a + direction * (segmentT * length);
+        float2 toPoint = position - closest;
+        signedOffset = math.dot(toPoint, normal);
+        distance = math.length(toPoint);
     }
 
-    public float2 Evaluate(float t, float offset)
+    public bool Evaluate(int segmentIndex, float segmentT, out float2 position, out float2 direction, out float2 normal)
     {
-        float2 start = StartPoint;
-        float2 end = EndPoint;
-        float2 axis = end - start;
-        float length = math.length(axis);
-        if (length <= 1e-5f)
+        position = float2.zero;
+        direction = new float2(1f, 0f);
+        normal = new float2(0f, 1f);
+
+        if (!IsValid || segmentIndex < 0 || segmentIndex >= SegmentCount)
         {
-            return start;
+            return false;
         }
 
-        float2 direction = axis / length;
-        float2 normal = new float2(-direction.y, direction.x);
-        return start + direction * (t * length) + normal * offset;
+        float length = _lengths[segmentIndex];
+        if (length <= 1e-5f)
+        {
+            return false;
+        }
+
+        direction = _directions[segmentIndex];
+        normal = _normals[segmentIndex];
+        position = _points[segmentIndex] + direction * (segmentT * length);
+        return true;
+    }
+
+    public float GetSegmentLength(int segmentIndex)
+    {
+        if (!IsValid || segmentIndex < 0 || segmentIndex >= SegmentCount)
+        {
+            return 0f;
+        }
+
+        return _lengths[segmentIndex];
+    }
+
+    public float GetArcLength(int segmentIndex, float segmentT)
+    {
+        if (!IsValid || segmentIndex < 0 || segmentIndex >= SegmentCount)
+        {
+            return 0f;
+        }
+
+        return _cumulativeLengths[segmentIndex] + math.clamp(segmentT, 0f, 1f) * _lengths[segmentIndex];
+    }
+
+    public float2 EvaluatePosition(int segmentIndex, float segmentT, float offset)
+    {
+        if (!Evaluate(segmentIndex, segmentT, out float2 position, out _, out float2 normal))
+        {
+            return position;
+        }
+
+        return position + normal * offset;
     }
 }

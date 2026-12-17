@@ -6,8 +6,10 @@ public struct StreamParticleData
 
     public float2 Position;
     public float2 Velocity;
-    public float T;
+    public float SegmentT;
     public float Offset;
+    public int SegmentIndex;
+    public float CaptureCooldown;
     public byte Element;
     public sbyte StreamId;
 }
