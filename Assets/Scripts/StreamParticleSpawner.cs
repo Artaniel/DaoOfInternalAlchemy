@@ -6,29 +6,32 @@ using UnityEngine;
 /// </summary>
 public sealed class StreamParticleSpawner : MonoBehaviour
 {
-    [Tooltip("Number of particles to spawn. Must fit the manager capacity.")]
-    [SerializeField] int _particleCount = 10000;
-    [Tooltip("Inner radius of the spawn ring, in world units.")]
-    [SerializeField] float _innerRadius = 1.5f;
-    [Tooltip("Outer radius of the spawn ring, in world units.")]
-    [SerializeField] float _outerRadius = 4.5f;
-    [Tooltip("Minimum initial speed, in world units per second.")]
-    [SerializeField] float _minSpeed = 0.1f;
-    [Tooltip("Maximum initial speed, in world units per second.")]
-    [SerializeField] float _maxSpeed = 0.6f;
+    [SerializeField] StreamSpawnerConfig _config;
 
-    public int ParticleCount => _particleCount;
+    public int ParticleCount => _config != null ? _config.ParticleCount : 0;
 
     public void Build(StreamParticleManager particleManager)
     {
-        for (int i = 0; i < _particleCount; i++)
+        if (_config == null)
+        {
+            Debug.LogError("[StreamParticleSpawner] Missing StreamSpawnerConfig.");
+            return;
+        }
+
+        int count = _config.ParticleCount;
+        float innerRadius = _config.InnerRadius;
+        float outerRadius = _config.OuterRadius;
+        float minSpeed = _config.MinSpeed;
+        float maxSpeed = _config.MaxSpeed;
+
+        for (int i = 0; i < count; i++)
         {
             float angle = UnityEngine.Random.value * 2f * Mathf.PI;
-            float radius = Mathf.Lerp(_innerRadius, _outerRadius, UnityEngine.Random.value);
+            float radius = Mathf.Lerp(innerRadius, outerRadius, UnityEngine.Random.value);
             float2 position = new float2(Mathf.Cos(angle) * radius, Mathf.Sin(angle) * radius);
 
             float direction = UnityEngine.Random.value * 2f * Mathf.PI;
-            float speed = Mathf.Lerp(_minSpeed, _maxSpeed, UnityEngine.Random.value);
+            float speed = Mathf.Lerp(minSpeed, maxSpeed, UnityEngine.Random.value);
             float2 velocity = new float2(Mathf.Cos(direction), Mathf.Sin(direction)) * speed;
 
             byte element = (byte)UnityEngine.Random.Range(0, StreamParticleData.ElementCount);

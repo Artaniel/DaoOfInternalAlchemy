@@ -8,15 +8,6 @@ using UnityEngine;
 /// </summary>
 public sealed class StreamParticleManager : MonoBehaviour
 {
-    [Tooltip("World half-size used for wrapping free particles.")]
-    [SerializeField] float _worldHalfSize = 5f;
-    [Tooltip("Maximum speed for free particles, in world units per second.")]
-    [SerializeField] float _freeSpeedLimit = 2f;
-    [Tooltip("Drag applied to free particles, 1/s.")]
-    [SerializeField] float _freeDrag = 0.2f;
-    [Tooltip("Spatial index cell size in world units. Smaller = fewer candidates, more build cost.")]
-    [SerializeField] float _spatialCellSize = 0.5f;
-
     readonly List<StreamChannel> _channels = new List<StreamChannel>(16);
     readonly List<int> _emptyCell = new List<int>(0);
 
@@ -25,25 +16,35 @@ public sealed class StreamParticleManager : MonoBehaviour
     int _gridWidth;
     int _gridHeight;
     float _gridCellSize;
+    float _gridWorldHalfSize;
+    float _gridChannelRadius;
     bool _spatialDirty = true;
+    StreamPhysicsConfig _config;
 
     public bool IsInitialized { get; private set; }
     public int Capacity => _particles.Length;
     public NativeArray<StreamParticleData> Particles => _particles;
     public int ActiveCount;
-    public float WorldHalfSize => _worldHalfSize;
+    public float WorldHalfSize => _config.WorldHalfSize;
     public int ChannelCount => _channels.Count;
 
-    public void Initialize(int capacity)
+    public void Initialize(int capacity, StreamPhysicsConfig config)
     {
         if (IsInitialized && _particles.IsCreated)
         {
             return;
         }
 
+        _config = config;
         _particles = new NativeArray<StreamParticleData>(capacity, Allocator.Persistent, NativeArrayOptions.ClearMemory);
         ActiveCount = 0;
-        IsInitialized = true;
+        IsInitialized = _config != null;
+
+        if (_config == null)
+        {
+            Debug.LogError("[StreamParticleManager] Missing StreamPhysicsConfig.");
+            return;
+        }
 
         Debug.Log($"[StreamParticleManager] Initialized {capacity} particles.");
     }
@@ -83,7 +84,7 @@ public sealed class StreamParticleManager : MonoBehaviour
 
     public void Tick(float deltaTime)
     {
-        if (!IsInitialized || !_particles.IsCreated)
+        if (!IsInitialized || !_particles.IsCreated || _config == null)
         {
             return;
         }
@@ -119,9 +120,20 @@ public sealed class StreamParticleManager : MonoBehaviour
             particle.CaptureCooldown -= delta;
         }
 
-        float dragFactor = math.exp(-_freeDrag * delta);
-        particle.Velocity *= dragFactor;
-        particle.Velocity = LimitSpeed(particle.Velocity, _freeSpeedLimit);
+        float minDriftSpeed = _config.MinDriftSpeed;
+        float speed = math.length(particle.Velocity);
+        if (speed > minDriftSpeed)
+        {
+            float dampedSpeed = speed * math.exp(-_config.FreeDrag * delta);
+            if (dampedSpeed < minDriftSpeed)
+            {
+                dampedSpeed = minDriftSpeed;
+            }
+
+            particle.Velocity *= dampedSpeed / speed;
+        }
+
+        particle.Velocity = LimitSpeed(particle.Velocity, _config.FreeSpeedLimit);
         particle.Position += particle.Velocity * delta;
         particle.Position = Wrap(particle.Position);
 
@@ -171,7 +183,7 @@ public sealed class StreamParticleManager : MonoBehaviour
             }
 
             // Do not capture near channel ends to avoid snap-back/re-capture artifacts.
-            float endMargin = channel.Radius * 2f;
+            float endMargin = channel.EndCaptureMargin;
             float arcLength = channel.GetArcLength(segmentIndex, segmentT);
             if (arcLength < endMargin || arcLength > channel.TotalLength - endMargin)
             {
@@ -194,23 +206,31 @@ public sealed class StreamParticleManager : MonoBehaviour
             return;
         }
 
+        // Capture by reference only: keep world position/velocity, no teleport.
         particle.StreamId = (sbyte)bestChannel;
         particle.SegmentIndex = bestSegment;
         particle.SegmentT = bestT;
         particle.Offset = bestOffset;
-        particle.Position = _channels[bestChannel].EvaluatePosition(bestSegment, bestT, bestOffset);
     }
 
     void EnsureSpatialIndex()
     {
-        if (!_spatialDirty)
+        float cellSize = math.max(0.1f, _config.SpatialCellSize);
+        float worldHalfSize = _config.WorldHalfSize;
+        float channelRadius = _channels.Count > 0 ? _channels[0].Radius : 0f;
+        bool configChanged = math.abs(cellSize - _gridCellSize) > 0.0001f
+            || math.abs(worldHalfSize - _gridWorldHalfSize) > 0.0001f
+            || math.abs(channelRadius - _gridChannelRadius) > 0.0001f;
+        if (!_spatialDirty && !configChanged)
         {
             return;
         }
 
         _spatialDirty = false;
-        _gridCellSize = math.max(0.1f, _spatialCellSize);
-        _gridWidth = math.max(1, (int)math.ceil((_worldHalfSize * 2f) / _gridCellSize));
+        _gridCellSize = cellSize;
+        _gridWorldHalfSize = worldHalfSize;
+        _gridChannelRadius = channelRadius;
+        _gridWidth = math.max(1, (int)math.ceil((worldHalfSize * 2f) / _gridCellSize));
         _gridHeight = _gridWidth;
 
         int cellCount = _gridWidth * _gridHeight;
@@ -289,7 +309,7 @@ public sealed class StreamParticleManager : MonoBehaviour
 
     int WorldToCell(float value)
     {
-        float normalized = (value + _worldHalfSize) / _gridCellSize;
+        float normalized = (value + _gridWorldHalfSize) / _gridCellSize;
         int cell = (int)math.floor(normalized);
         return math.clamp(cell, 0, _gridWidth - 1);
     }
@@ -304,13 +324,34 @@ public sealed class StreamParticleManager : MonoBehaviour
         }
 
         StreamChannel channel = _channels[channelIndex];
-        if (!channel.IsValid || particle.SegmentIndex < 0 || particle.SegmentIndex >= channel.SegmentCount)
+        if (!channel.IsValid)
         {
             Release(ref particle);
             return;
         }
 
-        if (!channel.Evaluate(particle.SegmentIndex, particle.SegmentT, out float2 axisPosition, out float2 direction, out float2 normal))
+        if (!ProjectLocal(channel, particle.Position, particle.SegmentIndex, out int segmentIndex, out float segmentT, out float offset, out float distance))
+        {
+            Release(ref particle);
+            return;
+        }
+
+        float endMargin = channel.EndCaptureMargin;
+        float arcLength = channel.GetArcLength(segmentIndex, segmentT);
+        if (endMargin > 0f && (arcLength < endMargin || arcLength > channel.TotalLength - endMargin))
+        {
+            Release(ref particle);
+            return;
+        }
+
+        float releaseRadius = channel.ReleaseRadius;
+        if (distance > releaseRadius)
+        {
+            Release(ref particle);
+            return;
+        }
+
+        if (!channel.Evaluate(segmentIndex, segmentT, out _, out float2 direction, out float2 normal))
         {
             Release(ref particle);
             return;
@@ -324,11 +365,11 @@ public sealed class StreamParticleManager : MonoBehaviour
 
         float radius = channel.Radius;
         float deadZone = radius * 0.4f;
-        float absOffset = math.abs(particle.Offset);
+        float absOffset = math.abs(offset);
         float pull = 0f;
         if (absOffset > deadZone)
         {
-            float sign = particle.Offset > 0f ? 1f : -1f;
+            float sign = offset > 0f ? 1f : -1f;
             float penetration = (absOffset - deadZone) / math.max(radius - deadZone, 0.001f);
             pull = -sign * penetration * channel.PullStrength;
         }
@@ -336,85 +377,51 @@ public sealed class StreamParticleManager : MonoBehaviour
         lateralVelocity += pull * delta;
         lateralVelocity *= math.exp(-channel.LateralDamping * delta);
 
-        particle.Offset += lateralVelocity * delta;
-
-        float segmentLength = channel.GetSegmentLength(particle.SegmentIndex);
-        if (segmentLength <= 1e-5f)
-        {
-            Release(ref particle);
-            return;
-        }
-
-        particle.SegmentT += (tangentialVelocity * delta) / segmentLength;
-
-        while (particle.SegmentT > 1f)
-        {
-            if (particle.SegmentIndex >= channel.SegmentCount - 1)
-            {
-                particle.SegmentT = 1f;
-                particle.Position = channel.EvaluatePosition(particle.SegmentIndex, particle.SegmentT, particle.Offset);
-                particle.Velocity = direction * tangentialVelocity + normal * lateralVelocity;
-                Release(ref particle);
-                return;
-            }
-
-            float overflow = (particle.SegmentT - 1f) * segmentLength;
-            particle.SegmentIndex++;
-            particle.SegmentT = 0f;
-            segmentLength = channel.GetSegmentLength(particle.SegmentIndex);
-            if (segmentLength <= 1e-5f)
-            {
-                Release(ref particle);
-                return;
-            }
-
-            particle.SegmentT = overflow / segmentLength;
-            if (!channel.Evaluate(particle.SegmentIndex, particle.SegmentT, out axisPosition, out direction, out normal))
-            {
-                Release(ref particle);
-                return;
-            }
-        }
-
-        while (particle.SegmentT < 0f)
-        {
-            if (particle.SegmentIndex <= 0)
-            {
-                particle.SegmentT = 0f;
-                particle.Position = channel.EvaluatePosition(particle.SegmentIndex, particle.SegmentT, particle.Offset);
-                particle.Velocity = direction * tangentialVelocity + normal * lateralVelocity;
-                Release(ref particle);
-                return;
-            }
-
-            float overflow = -particle.SegmentT * segmentLength;
-            particle.SegmentIndex--;
-            segmentLength = channel.GetSegmentLength(particle.SegmentIndex);
-            if (segmentLength <= 1e-5f)
-            {
-                Release(ref particle);
-                return;
-            }
-
-            particle.SegmentT = 1f - (overflow / segmentLength);
-            if (!channel.Evaluate(particle.SegmentIndex, particle.SegmentT, out axisPosition, out direction, out normal))
-            {
-                Release(ref particle);
-                return;
-            }
-        }
-
-        float releaseRadius = channel.ReleaseRadius;
-        if (math.abs(particle.Offset) > releaseRadius)
-        {
-            particle.Position = channel.EvaluatePosition(particle.SegmentIndex, particle.SegmentT, particle.Offset);
-            particle.Velocity = direction * tangentialVelocity + normal * lateralVelocity;
-            Release(ref particle);
-            return;
-        }
-
-        particle.Position = channel.EvaluatePosition(particle.SegmentIndex, particle.SegmentT, particle.Offset);
         particle.Velocity = direction * tangentialVelocity + normal * lateralVelocity;
+        particle.Position += particle.Velocity * delta;
+
+        float2 wrappedPosition = Wrap(particle.Position);
+        bool wrapped = math.lengthsq(wrappedPosition - particle.Position) > 0.0001f;
+        particle.Position = wrappedPosition;
+
+        particle.SegmentIndex = segmentIndex;
+        particle.SegmentT = segmentT;
+        particle.Offset = offset;
+
+        if (wrapped)
+        {
+            // Boundary crossing breaks channel ownership; release and let normal wrapping rules apply.
+            Release(ref particle);
+        }
+    }
+
+    bool ProjectLocal(StreamChannel channel, float2 position, int hintSegmentIndex, out int bestSegmentIndex, out float bestSegmentT, out float bestOffset, out float bestDistance)
+    {
+        bestSegmentIndex = -1;
+        bestSegmentT = 0f;
+        bestOffset = 0f;
+        bestDistance = float.MaxValue;
+
+        int min = math.max(0, hintSegmentIndex - 2);
+        int max = math.min(channel.SegmentCount - 1, hintSegmentIndex + 2);
+        for (int i = min; i <= max; i++)
+        {
+            channel.ProjectSegment(position, i, out float t, out float offset, out float distance);
+            if (distance < bestDistance)
+            {
+                bestDistance = distance;
+                bestSegmentIndex = i;
+                bestSegmentT = t;
+                bestOffset = offset;
+            }
+        }
+
+        if (bestSegmentIndex >= 0)
+        {
+            return true;
+        }
+
+        return channel.Project(position, out bestSegmentIndex, out bestSegmentT, out bestOffset, out bestDistance);
     }
 
     void Release(ref StreamParticleData particle)
@@ -457,14 +464,15 @@ public sealed class StreamParticleManager : MonoBehaviour
 
     float WrapCoordinate(float value)
     {
-        float size = _worldHalfSize * 2f;
-        float wrapped = (value + _worldHalfSize) % size;
+        float worldHalfSize = _config.WorldHalfSize;
+        float size = worldHalfSize * 2f;
+        float wrapped = (value + worldHalfSize) % size;
         if (wrapped < 0f)
         {
             wrapped += size;
         }
 
-        return wrapped - _worldHalfSize;
+        return wrapped - worldHalfSize;
     }
 
     void OnDestroy()

@@ -5,56 +5,34 @@
 /// </summary>
 public sealed class StreamChannel
 {
-    public float Radius;
-    public float ReleaseRadiusMultiplier = 1.3f;
-    public float FlowSpeed = 2f;
-    public float FlowInfluence = 2f;
-    public float PullStrength = 6f;
-    public float LateralDamping = 0.5f;
-
+    readonly StreamChannelConfig _config;
     readonly float2[] _points;
     readonly float2[] _directions;
     readonly float2[] _normals;
     readonly float[] _lengths;
     readonly float[] _cumulativeLengths;
     readonly float _totalLength;
-    readonly float2 _boundsMin;
-    readonly float2 _boundsMax;
 
-    public float ReleaseRadius => Radius * ReleaseRadiusMultiplier;
+    public float Radius => _config.ChannelRadius;
+    public float ReleaseRadius => _config.ChannelRadius * _config.ReleaseRadiusMultiplier;
+    public float FlowSpeed => _config.FlowSpeed;
+    public float FlowInfluence => _config.FlowInfluence;
+    public float PullStrength => _config.PullStrength;
+    public float LateralDamping => _config.LateralDamping;
+    public float EndCaptureMargin => _config.EndCaptureMargin;
     public int SegmentCount => _points.Length - 1;
     public bool IsValid => _points != null && _points.Length >= 2;
-    public float2 BoundsMin => _boundsMin;
-    public float2 BoundsMax => _boundsMax;
     public float TotalLength => _totalLength;
 
-    public StreamChannel(float2[] points, float radius, float flowSpeed, float flowInfluence, float pullStrength, float lateralDamping, float releaseRadiusMultiplier)
+    public StreamChannel(float2[] points, StreamChannelConfig config)
     {
         _points = points;
-        Radius = radius;
-        FlowSpeed = flowSpeed;
-        FlowInfluence = flowInfluence;
-        PullStrength = pullStrength;
-        LateralDamping = lateralDamping;
-        ReleaseRadiusMultiplier = releaseRadiusMultiplier;
+        _config = config;
 
         _directions = new float2[SegmentCount];
         _normals = new float2[SegmentCount];
         _lengths = new float[SegmentCount];
         _cumulativeLengths = new float[SegmentCount];
-
-        float2 min = new float2(float.MaxValue, float.MaxValue);
-        float2 max = new float2(float.MinValue, float.MinValue);
-
-        for (int i = 0; i < _points.Length; i++)
-        {
-            float2 point = _points[i];
-            min = math.min(min, point);
-            max = math.max(max, point);
-        }
-
-        _boundsMin = min - new float2(radius, radius);
-        _boundsMax = max + new float2(radius, radius);
 
         float cumulative = 0f;
         for (int i = 0; i < SegmentCount; i++)
@@ -79,39 +57,6 @@ public sealed class StreamChannel
         }
 
         _totalLength = cumulative;
-    }
-
-    public bool ContainsInBounds(float2 position)
-    {
-        return position.x >= _boundsMin.x && position.x <= _boundsMax.x
-            && position.y >= _boundsMin.y && position.y <= _boundsMax.y;
-    }
-
-    public bool Project(float2 position, out int bestSegmentIndex, out float bestSegmentT, out float bestOffset, out float bestDistance)
-    {
-        bestSegmentIndex = -1;
-        bestSegmentT = 0f;
-        bestOffset = 0f;
-        bestDistance = float.MaxValue;
-
-        if (!IsValid)
-        {
-            return false;
-        }
-
-        for (int i = 0; i < SegmentCount; i++)
-        {
-            ProjectSegment(position, i, out float t, out float offset, out float distance);
-            if (distance < bestDistance)
-            {
-                bestDistance = distance;
-                bestSegmentIndex = i;
-                bestSegmentT = t;
-                bestOffset = offset;
-            }
-        }
-
-        return bestSegmentIndex >= 0;
     }
 
     public void ProjectSegment(float2 position, int segmentIndex, out float segmentT, out float signedOffset, out float distance)
@@ -188,5 +133,32 @@ public sealed class StreamChannel
         }
 
         return position + normal * offset;
+    }
+
+    public bool Project(float2 position, out int bestSegmentIndex, out float bestSegmentT, out float bestOffset, out float bestDistance)
+    {
+        bestSegmentIndex = -1;
+        bestSegmentT = 0f;
+        bestOffset = 0f;
+        bestDistance = float.MaxValue;
+
+        if (!IsValid)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < SegmentCount; i++)
+        {
+            ProjectSegment(position, i, out float t, out float offset, out float distance);
+            if (distance < bestDistance)
+            {
+                bestDistance = distance;
+                bestSegmentIndex = i;
+                bestSegmentT = t;
+                bestOffset = offset;
+            }
+        }
+
+        return bestSegmentIndex >= 0;
     }
 }
